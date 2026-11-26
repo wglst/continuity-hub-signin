@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sign in to the continuity hub</title>
+<style>
+  :root { --bg:#f7f7f5; --card:#fff; --ink:#1d1d1b; --muted:#6b6b66; --line:#e3e2dd; --accent:#2f5fd0; --bad:#b42318; --good:#1f7a4d; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151514; --card:#1e1e1c; --ink:#ecebe6; --muted:#a3a29c; --line:#34332f; --accent:#7fa2ff; --bad:#ff7a6e; --good:#5cc08a; } }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; padding:24px; }
+  main { width:100%; max-width:440px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:28px; }
+  h1 { font-size:19px; margin:0 0 6px; }
+  p { margin:8px 0; }
+  .muted { color:var(--muted); font-size:14px; }
+  label { display:block; font-weight:600; margin:16px 0 6px; }
+  input { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); }
+  .row { display:flex; gap:10px; margin-top:18px; flex-wrap:wrap; }
+  button { font:inherit; padding:10px 16px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.6; cursor:default; }
+  .err { color:var(--bad); }
+  .ok { color:var(--good); }
+  ul { margin:6px 0 0; padding-left:20px; }
+  .box { border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin-top:14px; }
+</style>
+</head>
+<body>
+<main id="app"><p class="muted">Loading…</p></main>
+<script type="module">
+// Consent page for the continuity hub's sign-in (Supabase Auth OAuth 2.1 server).
+// Supabase sends people here with ?authorization_id=… when a Claude app asks to
+// connect. They sign in with an emailed link, then approve or deny.
+// The key below is Supabase's *publishable* key, designed to be public.
+// Every value is shown with textContent, never as HTML.
+import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/+esm";
+
+const SUPABASE_URL = "https://crxdxkwzjsjlxyqgzknz.supabase.co";
+const PUBLISHABLE_KEY = "sb_publishable_ai82E3juFUWGRsM1kja4hg_fHNBhYal";
+const supabase = createClient(SUPABASE_URL, PUBLISHABLE_KEY, { auth: { flowType: "pkce", detectSessionInUrl: true, persistSession: true } });
+
+const app = document.getElementById("app");
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) e.append(k instanceof Node ? k : String(k));
+  return e;
+};
+const show = (...nodes) => app.replaceChildren(...nodes);
+const params = new URLSearchParams(location.search);
+// Keep the authorization id across the email round trip.
+const authorizationId = params.get("authorization_id") || sessionStorage.getItem("hub_authorization_id");
+if (params.get("authorization_id")) sessionStorage.setItem("hub_authorization_id", params.get("authorization_id"));
+
+function fail(message) {
+  show(el("h1", {}, "Can't connect"), el("p", { class: "err" }, message),
+    el("p", { class: "muted" }, "Close this tab and start again from your Claude app. If it keeps happening, ask your hub admin."));
+}
+
+async function askForEmail(note) {
+  const email = el("input", { type: "email", autocomplete: "email", required: "", placeholder: "you@yourstudio.com", id: "email" });
+  const msg = el("p", { role: "status" }, note || "");
+  const send = el("button", { class: "primary" }, "Email me a sign-in link");
+  const go = async () => {
+    if (!email.value.includes("@")) { msg.className = "err"; msg.textContent = "Enter your work email."; return; }
+    send.disabled = true; msg.className = "muted"; msg.textContent = "Sending…";
+    const back = new URL(location.href);
+    back.search = "";
+    back.searchParams.set("authorization_id", authorizationId);
+    const { error } = await supabase.auth.signInWithOtp({
+      email: email.value.trim(),
+      options: { shouldCreateUser: false, emailRedirectTo: back.href },
+    });
+    send.disabled = false;
+    if (error) {
+      msg.className = "err";
+      msg.textContent = /not allowed|signups/i.test(error.message)
+        ? "This email isn't invited to the hub. Ask your hub admin to invite you."
+        : error.message;
+      return;
+    }
+    msg.className = "ok";
+    msg.textContent = "Check your email and open the link in this browser. You can close this tab after.";
+  };
+  email.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  send.addEventListener("click", go);
+  show(
+    el("h1", {}, "Sign in to the continuity hub"),
+    el("p", { class: "muted" }, "A Claude app wants to connect to your studio's continuity hub. First, confirm who you are."),
+    el("label", { for: "email" }, "Work email"), email,
+    el("div", { class: "row" }, send), msg,
+  );
+  email.focus();
+}
+
+async function consent(user) {
+  const { data, error } = await supabase.auth.oauth.getAuthorizationDetails(authorizationId);
+  if (error || !data) return fail(error?.message || "This sign-in request has expired.");
+  // Already approved before: go straight back to the app.
+  if (!("authorization_id" in data) && data.redirect_url) return location.assign(data.redirect_url);
+
+  const decide = async (approve, buttons) => {
+    buttons.forEach((b) => (b.disabled = true));
+    const fn = approve ? supabase.auth.oauth.approveAuthorization : supabase.auth.oauth.denyAuthorization;
+    const { data: d, error: e } = await fn.call(supabase.auth.oauth, authorizationId);
+    if (e || !d?.redirect_url) return fail(e?.message || "Could not complete the request.");
+    sessionStorage.removeItem("hub_authorization_id");
+    location.assign(d.redirect_url);
+  };
+  const approve = el("button", { class: "primary" }, "Allow");
+  const deny = el("button", {}, "Deny");
+  approve.addEventListener("click", () => decide(true, [approve, deny]));
+  deny.addEventListener("click", () => decide(false, [approve, deny]));
+  const scopes = (data.scope || "").split(" ").filter(Boolean);
+  show(
+    el("h1", {}, "Allow " + (data.client?.name || "this app") + "?"),
+    el("p", {}, "It will use the continuity hub as you: read and update work in the projects your station can see."),
+    el("div", { class: "box" },
+      el("p", { class: "muted" }, "Signed in as"), el("p", {}, user.email || "your account"),
+      el("p", { class: "muted" }, "Returning to"), el("p", {}, (() => { try { return new URL(data.redirect_uri).host; } catch { return data.redirect_uri || ""; } })()),
+      scopes.length ? [el("p", { class: "muted" }, "Requested"), el("ul", {}, scopes.map((s) => el("li", {}, s)))] : null),
+    el("p", { class: "muted" }, "Agents can never approve deployments, client messages or deletions; those always need a person."),
+    el("div", { class: "row" }, approve, deny),
+    el("p", { class: "muted" }, el("a", { href: "#", onclick: async (e) => { e.preventDefault(); await supabase.auth.signOut(); askForEmail(); } }, "Not you? Use another email")),
+  );
+}
+
+async function main() {
+  if (!authorizationId) return fail("This page opens from a Claude app's “connect” button. There's no sign-in request here.");
+  // After the email link, supabase-js exchanges ?code= for a session automatically.
+  const { data: { session } } = await supabase.auth.getSession();
+  if (location.search.includes("code=")) history.replaceState(null, "", location.pathname + "?authorization_id=" + encodeURIComponent(authorizationId));
+  if (!session) return askForEmail();
+  return consent(session.user);
+}
+main().catch((e) => fail(e?.message || String(e)));
+</script>
+</body>
+</html>
