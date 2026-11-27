@@ -192,7 +192,7 @@ async function load() {
   renderTabs(); render();
 }
 
-const TABS = [["overview", "Overview"], ["tasks", "Tasks"], ["approvals", "Approvals"], ["stations", "Stations"], ["health", "Health"], ["activity", "Activity"]];
+const TABS = [["overview", "Overview"], ["projects", "Projects"], ["tasks", "Tasks"], ["approvals", "Approvals"], ["stations", "Stations"], ["health", "Health"], ["activity", "Activity"]];
 function renderTabs() {
   $("#tabs").hidden = false;
   $("#tabs").replaceChildren(...TABS.map(([id, label]) => {
@@ -203,7 +203,7 @@ function renderTabs() {
 
 function render() {
   const d = state.data, m = $("#main");
-  const views = { overview, tasks, approvals, stations, health, activity };
+  const views = { overview, projects, tasks, approvals, stations, health, activity };
   m.replaceChildren(el("div", { class: "row muted", style: "margin-bottom:12px" }, "Updated " + fmt(d.generated_at) + " ", el("button", { class: "act", onclick: refresh }, "Refresh")), ...views[state.tab](d));
 }
 async function refresh() { try { await load(); } catch (e) { signIn(e.message); } }
@@ -231,12 +231,49 @@ function overview(d) {
   ];
 }
 
+const PAGE = 200;
 function tasks(d) {
-  const sel = el("select", { onchange: (e) => { state.filter = e.target.value; render(); } },
-    ["active", "all", "open", "claimed", "blocked", "done"].map((s) => { const o = el("option", { value: s }, s); if ((state.filter || "active") === s) o.selected = true; return o; }));
+  const sel = el("select", { "aria-label": "Task status", onchange: (e) => { state.filter = e.target.value; state.taskLimit = PAGE; render(); } },
+    ["active", "all", "open", "claimed", "blocked", "done", "cancelled"].map((s) => { const o = el("option", { value: s }, s); if ((state.filter || "active") === s) o.selected = true; return o; }));
+  const q = el("input", { type: "search", placeholder: "Filter by project or title", "aria-label": "Filter tasks", value: state.taskQuery || "", size: "26" });
+  q.addEventListener("input", () => { state.taskQuery = q.value; state.taskLimit = PAGE; renderTaskList(); });
   const f = state.filter || "active";
-  const list = d.tasks.filter((t) => f === "all" || (f === "active" ? t.status !== "done" && t.status !== "cancelled" : t.status === f));
-  return [el("section", {}, el("div", { class: "row", style: "margin-bottom:8px" }, el("h2", { style: "margin:0" }, "Tasks"), sel), taskTable(list, "No tasks here.")) ];
+  const byStatus = d.tasks.filter((t) => f === "all" || (f === "active" ? t.status !== "done" && t.status !== "cancelled" : t.status === f));
+  const holder = el("div");
+  // Only the table re-renders while typing, so the filter box keeps focus.
+  const renderTaskList = () => {
+    const needle = (state.taskQuery || "").trim().toLowerCase();
+    const list = needle ? byStatus.filter((t) => (t.id + " " + t.project + " " + t.title).toLowerCase().includes(needle)) : byStatus;
+    const limit = state.taskLimit || PAGE;
+    holder.replaceChildren(taskTable(list.slice(0, limit), "No tasks here."),
+      list.length > limit ? el("div", { class: "row", style: "margin-top:8px" }, el("span", { class: "muted" }, "Showing " + limit + " of " + list.length + "."),
+        el("button", { class: "act", onclick: () => { state.taskLimit = limit + PAGE; renderTaskList(); } }, "Show more")) : null);
+  };
+  renderTaskList();
+  return [el("section", {}, el("div", { class: "row", style: "margin-bottom:8px" }, el("h2", { style: "margin:0" }, "Tasks"), sel, q,
+    el("span", { class: "muted" }, f === "active" ? "Done and cancelled tasks are hidden; pick all, done or cancelled to see them." : "")), holder)];
+}
+
+const projectChip = (p) => el("span", { class: "chip " + (p.status === "active" ? "good" : p.status === "paused" ? "warn" : "muted") }, p.status);
+function projects(d) {
+  const f = state.projectFilter || "active";
+  const sel = el("select", { "aria-label": "Project status", onchange: (e) => { state.projectFilter = e.target.value; render(); } },
+    [["all", "All"], ["active", "Active"], ["paused", "Paused"], ["archived", "Archived"]].map(([v, l]) => { const o = el("option", { value: v }, l); if (f === v) o.selected = true; return o; }));
+  const q = el("input", { type: "search", placeholder: "Filter by name", "aria-label": "Filter projects by name", value: state.projectQuery || "", size: "22" });
+  const names = new Map(d.projects.map((p) => [p.id, p.name]));
+  const holder = el("div");
+  const renderList = () => {
+    const needle = (state.projectQuery || "").trim().toLowerCase();
+    const list = d.projects.filter((p) => (f === "all" || p.status === f) && (!needle || (p.name + " " + p.id).toLowerCase().includes(needle)));
+    holder.replaceChildren(list.length ? el("table", {}, el("tr", {}, ["Name", "Status", "Parent", "Iteration", "Open", "Done"].map((h) => el("th", {}, h))),
+      list.map((p) => el("tr", { class: "click", onclick: () => openProject(p.id) },
+        el("td", {}, p.name), el("td", {}, projectChip(p)), el("td", { class: "muted" }, p.parent ? names.get(p.parent) || p.parent : ""),
+        el("td", {}, p.iteration || ""), el("td", {}, p.counts.open + p.counts.claimed + p.counts.blocked), el("td", { class: "muted" }, p.counts.done))))
+      : el("div", { class: "empty" }, d.projects.length ? "No projects match." : "No project records yet."));
+  };
+  q.addEventListener("input", () => { state.projectQuery = q.value; renderList(); });
+  renderList();
+  return [el("section", {}, el("div", { class: "row", style: "margin-bottom:8px" }, el("h2", { style: "margin:0" }, "Projects (" + d.projects.length + ")"), sel, q), holder)];
 }
 
 function approvals(d) {
@@ -344,7 +381,49 @@ async function openTask(id) {
       el("h3", {}, "History"),
       el("table", {}, c.history.map((e) => el("tr", {}, el("td", { class: "muted" }, fmt(e.ts)), el("td", {}, e.actor), el("td", {}, el("span", { class: "chip" }, e.type)), el("td", { class: "muted" }, summarize(e.payload))))),
     ].filter(Boolean));
-    $("#detail").showModal();
+    if (!$("#detail").open) $("#detail").showModal();
+  } catch (e) { $("#main").prepend(el("div", { class: "err", role: "status" }, e.message)); }
+}
+async function openProject(id) {
+  try {
+    const c = await call("/project?id=" + encodeURIComponent(id));
+    const p = c.project, h = c.last_handoff, n = c.counts;
+    const msg = el("span", { class: "err", role: "status" });
+    const save = async (change) => {
+      msg.textContent = "Saving…";
+      try { await call("/projects/update", { id: p.id, ...change }); await refresh(); await openProject(p.id); }
+      catch (e) { msg.textContent = e.message; }
+    };
+    const statusButtons = ["active", "paused", "archived"].map((s) => el("button", {
+      class: "act" + (p.status === s ? " primary" : ""), "aria-pressed": String(p.status === s),
+      onclick: () => { if (p.status !== s) save({ status: s }); },
+    }, s[0].toUpperCase() + s.slice(1)));
+    const iter = el("input", { value: p.iteration || "", placeholder: "e.g. v2 launch", "aria-label": "Iteration for " + p.name, size: "20" });
+    iter.addEventListener("keydown", (e) => { if (e.key === "Enter") save({ iteration: iter.value.trim() || null }); });
+    $("#detailBody").replaceChildren(...[
+      el("h2", {}, p.name + " · " + p.id),
+      kv("Status", projectChip(p), "Parent", c.parent ? (c.parent.name || c.parent.id) : "none", "Iteration", p.iteration || "none",
+        "Tasks", n.open + " open, " + n.claimed + " in progress, " + n.blocked + " blocked, " + n.done + " done, " + n.cancelled + " cancelled",
+        "Source", p.source ? p.source.system + " " + p.source.id : "", "Updated", fmt(p.updated_at)),
+      p.note ? el("p", { class: "muted" }, p.note) : null,
+      p.created_at ? el("div", { class: "row", style: "margin:12px 0" }, el("span", { class: "muted" }, "Status"), ...statusButtons,
+        el("span", { class: "muted", style: "margin-left:12px" }, "Iteration"), iter,
+        el("button", { class: "act", onclick: () => save({ iteration: iter.value.trim() || null }) }, "Set"), msg) : null,
+      el("h3", {}, "Intention"), p.intention ? el("pre", {}, p.intention) : el("div", { class: "empty" }, "None recorded."),
+      el("h3", {}, "Current state"), p.current_state ? el("pre", {}, p.current_state) : el("div", { class: "empty" }, "None recorded."),
+      c.subprojects.length ? el("h3", {}, "Sub-projects") : null,
+      c.subprojects.length ? el("ul", {}, c.subprojects.map((x) => el("li", {}, el("button", { class: "act", onclick: () => openProject(x.id) }, x.name), " ", projectChip(x)))) : null,
+      el("h3", {}, "Open tasks"), c.open_tasks.length ? el("table", {}, c.open_tasks.map((t) => el("tr", { class: "click", onclick: () => openTask(t.id) },
+        el("td", {}, t.id), el("td", {}, t.priority), el("td", {}, t.title), el("td", {}, statusChip(t)), el("td", {}, t.claimant || ""))))
+        : el("div", { class: "empty" }, "No open tasks."),
+      el("h3", {}, "Last handoff"),
+      h ? kv("Task", h.task, "By", h.actor + ", " + fmt(h.at), "Done", h.done, "Next", h.next, "Blockers", h.blockers || "none", "Questions", h.questions || "none") : el("div", { class: "empty" }, "No handoff yet."),
+      el("h3", {}, "Decisions"), c.decisions.length ? el("ul", {}, c.decisions.slice().reverse().map((x) => el("li", {}, x.title + ": " + x.decision, el("span", { class: "muted" }, " (" + fmt(x.at) + ")"))))
+        : el("div", { class: "empty" }, "No decisions recorded."),
+      el("h3", {}, "Recent activity"), c.recent_activity.length ? el("table", {}, c.recent_activity.map((e) => el("tr", {}, el("td", { class: "muted" }, fmt(e.ts)), el("td", {}, e.actor), el("td", {}, el("span", { class: "chip" }, e.type)), el("td", { class: "muted" }, summarize(e.payload)))))
+        : el("div", { class: "empty" }, "No activity yet."),
+    ].filter(Boolean));
+    if (!$("#detail").open) $("#detail").showModal();
   } catch (e) { $("#main").prepend(el("div", { class: "err", role: "status" }, e.message)); }
 }
 $("#closeDetail").addEventListener("click", () => $("#detail").close());
