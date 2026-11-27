@@ -48,12 +48,41 @@
   dialog::backdrop { background:rgba(0,0,0,.35); }
   .kv { display:grid; grid-template-columns:140px 1fr; gap:4px 12px; }
   .kv div:nth-child(odd) { color:var(--muted); }
+  /* DBA agent: a right-side drawer, open across tabs; on narrow screens it covers the page. */
+  #dbaToggle { margin-left:8px; }
+  #dba { position:fixed; top:0; right:0; bottom:0; width:400px; max-width:100vw; display:flex; flex-direction:column; background:var(--card); border-left:1px solid var(--line); box-shadow:-4px 0 16px rgba(0,0,0,.08); z-index:10; }
+  #dba[hidden] { display:none; }
+  @media (max-width:760px) { #dba { width:100vw; border-left:0; } }
+  @media (min-width:761px) { body.dba-open { padding-right:400px; } }
+  .dba-head { display:flex; align-items:center; gap:8px; padding:12px 14px; border-bottom:1px solid var(--line); }
+  .dba-head h2 { font-size:14px; margin:0 auto 0 0; }
+  .dba-log { flex:1; overflow-y:auto; padding:12px 14px; display:flex; flex-direction:column; gap:12px; }
+  .turn { display:flex; flex-direction:column; }
+  .turn.you { align-items:flex-end; }
+  .turn .from { font-size:11px; color:var(--muted); margin-bottom:2px; }
+  .msg { white-space:pre-wrap; overflow-wrap:anywhere; padding:8px 10px; border-radius:8px; max-width:100%; }
+  .msg.you { background:var(--chip); max-width:90%; }
+  .msg.agent { border:1px solid var(--line); }
+  .msg.error { color:var(--bad); border:1px solid var(--line); }
+  .proposal { border:1px solid var(--line); border-left:3px solid var(--warn); border-radius:6px; padding:8px 10px; margin-top:8px; }
+  .dba-form { padding:10px 14px; border-top:1px solid var(--line); }
+  .dba-form textarea { width:100%; min-height:64px; resize:vertical; font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); }
+  .dba-foot { padding:0 14px 10px; font-size:12px; color:var(--muted); }
 </style>
 </head>
 <body>
-<header><h1>Continuity hub admin</h1><span class="who" id="who"></span></header>
+<header><h1>Continuity hub admin</h1><span class="who" id="who"></span><button class="act" id="dbaToggle" hidden aria-expanded="false" aria-controls="dba" aria-label="Open the DBA agent">DBA agent</button></header>
 <nav id="tabs" hidden></nav>
 <main id="main"></main>
+<aside id="dba" hidden aria-label="DBA agent">
+  <div class="dba-head"><h2>DBA agent</h2><button class="act" id="dbaNew" aria-label="Start a new conversation with the DBA agent">New conversation</button><button class="act" id="dbaClose" aria-label="Close the DBA agent">Close</button></div>
+  <div class="dba-log" id="dbaLog" role="log" aria-live="polite" aria-label="Conversation with the DBA agent"></div>
+  <div class="dba-form">
+    <textarea id="dbaInput" rows="3" aria-label="Question for the DBA agent" placeholder="Ask about tasks, projects, stations… (Enter sends, Shift+Enter for a new line)"></textarea>
+    <div class="row" style="margin-top:6px"><button class="act primary" id="dbaSend" aria-label="Send the question to the DBA agent">Send</button><span class="muted" id="dbaBusy" role="status"></span></div>
+  </div>
+  <div class="dba-foot" id="dbaFoot"></div>
+</aside>
 <dialog id="detail"><div id="detailBody"></div><div class="row" style="margin-top:12px"><button class="act" id="closeDetail">Close</button></div></dialog>
 <script>
 "use strict";
@@ -159,6 +188,7 @@ function signInWithEmail(message) {
 
 function signIn(message) {
   $("#tabs").hidden = true; $("#who").textContent = "";
+  $("#dbaToggle").hidden = true; $("#dba").hidden = true; document.body.classList.remove("dba-open");
   if (HOSTED) return signInWithEmail(message);
   const api = el("input", { id: "api", value: state.api, spellcheck: "false" });
   const token = el("input", { id: "token", type: "password", autocomplete: "off", placeholder: "chub_…" });
@@ -188,8 +218,10 @@ function signIn(message) {
 async function load() {
   state.data = await call("/overview");
   const d = state.data;
-  $("#who").replaceChildren(d.you.actor + " · " + d.backend + " · ", el("button", { class: "act", onclick: () => { sessionStorage.clear(); state.token = ""; signIn(); } }, "Sign out"));
+  $("#who").replaceChildren(d.you.actor + " · " + d.backend + " · ", el("button", { class: "act", onclick: () => { sessionStorage.clear(); resetAsst(); state.token = ""; signIn(); } }, "Sign out"));
   renderTabs(); render();
+  $("#dbaToggle").hidden = false;
+  if (asst.open && $("#dba").hidden) setDbaOpen(true);
 }
 
 const TABS = [["overview", "Overview"], ["projects", "Projects"], ["tasks", "Tasks"], ["approvals", "Approvals"], ["stations", "Stations"], ["health", "Health"], ["activity", "Activity"]];
@@ -427,6 +459,168 @@ async function openProject(id) {
   } catch (e) { $("#main").prepend(el("div", { class: "err", role: "status" }, e.message)); }
 }
 $("#closeDetail").addEventListener("click", () => $("#detail").close());
+
+// ---------- DBA agent drawer ----------
+// The API's history is opaque: it goes back with the next question. History and
+// the visible transcript live in this tab's sessionStorage, so a reload keeps
+// the conversation and Sign out clears it.
+const ASST_KEY = "hubAssistant";
+const asst = (() => {
+  const blank = { open: false, history: [], transcript: [] };
+  try {
+    const s = JSON.parse(sessionStorage.getItem(ASST_KEY) || "null");
+    if (s && Array.isArray(s.history) && Array.isArray(s.transcript)) return { open: Boolean(s.open), history: s.history, transcript: s.transcript };
+  } catch {}
+  return blank;
+})();
+asst.busy = false; asst.ready = true; asst.gen = 0;
+const saveAsst = () => { try { sessionStorage.setItem(ASST_KEY, JSON.stringify({ open: asst.open, history: asst.history, transcript: asst.transcript })); } catch {} };
+function resetAsst() { asst.gen++; asst.open = false; asst.history = []; asst.transcript = []; asst.busy = false; renderLog(); syncInput(); }
+
+const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+const describeFilter = (f) => Object.entries(f || {}).filter(([, v]) => v !== undefined && v !== null && v !== "" && !(Array.isArray(v) && !v.length))
+  .map(([k, v]) => k + ": " + (Array.isArray(v) ? v.slice(0, 5).join(", ") + (v.length > 5 ? " +" + (v.length - 5) + " more" : "") : v)).join(", ");
+function describeProposal(p) {
+  const f = describeFilter(p.filter), where = f ? " (" + f + ")" : "";
+  if (p.kind === "bulk_tasks") return (p.action === "close" ? "Close " : "Cancel ") + plural(p.count, "task") + where + (p.summary ? " — " + p.summary : "");
+  return "Set " + plural(p.count, "project") + " to " + p.set_status + where;
+}
+
+// Applying takes two clicks, like switching a station off.
+function proposalCard(entry, i) {
+  const p = entry.proposals[i], done = entry.applied && entry.applied[i], label = describeProposal(p);
+  const msg = el("span", { class: "muted", role: "status" }, done ? "Applied to " + plural(done.count, "item") + "." : "");
+  const btn = el("button", { class: "act primary", "aria-label": "Apply: " + label }, done ? "Applied" : "Apply");
+  if (done) btn.disabled = true;
+  let armed = false;
+  const disarm = () => { armed = false; btn.textContent = "Apply"; btn.setAttribute("aria-label", "Apply: " + label); };
+  btn.addEventListener("click", async () => {
+    if (!armed) {
+      armed = true; btn.textContent = "Confirm: apply to " + plural(p.count, "item");
+      btn.setAttribute("aria-label", "Confirm: apply to " + plural(p.count, "item") + ": " + label);
+      msg.className = "muted"; msg.textContent = "Click again to make this change in the hub.";
+      return;
+    }
+    btn.disabled = true; msg.className = "muted"; msg.textContent = "Applying…";
+    try {
+      const out = await call("/assistant/apply", { proposal: p });
+      const count = Number(out.count) || 0;
+      entry.applied = entry.applied || {}; entry.applied[i] = { count }; saveAsst();
+      btn.textContent = "Applied"; btn.setAttribute("aria-label", "Applied: " + label);
+      msg.textContent = "Applied to " + plural(count, "item") + ".";
+      await refresh();
+    } catch (e) { msg.className = "err"; msg.textContent = e.message; btn.disabled = false; disarm(); }
+  });
+  return el("div", { class: "proposal" }, el("div", {}, label), el("div", { class: "row", style: "margin-top:6px" }, btn, msg));
+}
+
+function renderLog() {
+  const log = $("#dbaLog");
+  const who = { you: "You", agent: "DBA agent", error: "Error" };
+  log.replaceChildren(...(asst.transcript.length ? asst.transcript.map((t) => el("div", { class: "turn " + t.role },
+      el("div", { class: "from" }, who[t.role] || t.role),
+      el("div", { class: "msg " + t.role }, t.text),
+      t.lane ? el("div", { class: "from", style: "margin-top:2px" }, t.lane === "subscription" ? "via subscription" : "via API") : null,
+      t.note ? el("div", { class: "from" }, t.note) : null,
+      (t.proposals || []).map((_, i) => proposalCard(t, i))))
+    : [el("div", { class: "empty" }, "Ask about tasks, projects, stations or the hub's health. Bulk changes come back as proposals that you apply yourself.")]));
+  log.scrollTop = log.scrollHeight;
+}
+
+function syncInput() {
+  const off = asst.busy || !asst.ready;
+  $("#dbaInput").disabled = off; $("#dbaSend").disabled = off;
+  $("#dbaBusy").textContent = asst.busy ? "Thinking… (this can take up to a minute)" : "";
+}
+
+const NOT_SET_UP = "The DBA agent isn't set up yet (needs the hub's ANTHROPIC_API_KEY secret or a subscription runner).";
+// Footer: which lanes are up, and the API lane's model and token budget.
+asst.status = null;
+function renderFoot() {
+  const s = asst.status, foot = $("#dbaFoot");
+  if (!s) return;
+  if (!s.lanes.api && !s.lanes.subscription) { foot.textContent = NOT_SET_UP; return; }
+  const lanes = "Subscription runner: " + (s.lanes.subscription ? "online" : "offline") + " · API: " + (s.lanes.api ? "on" : "off");
+  foot.replaceChildren(el("div", {}, lanes), s.lanes.api ? el("div", {}, (s.model ? s.model + " · " : "") + "today: " + Number(s.used_today || 0).toLocaleString()
+    + " / " + (s.daily_limit ? Number(s.daily_limit).toLocaleString() : "no limit") + " tokens") : null);
+}
+async function loadAsstStatus() {
+  try {
+    const s = await call("/assistant/status");
+    asst.status = { lanes: { api: Boolean(s.lanes && s.lanes.api), subscription: Boolean(s.lanes && s.lanes.subscription) }, model: s.model, used_today: s.used_today, daily_limit: s.daily_limit };
+    asst.ready = asst.status.lanes.api || asst.status.lanes.subscription;
+    renderFoot();
+  } catch (e) { $("#dbaFoot").textContent = e.message; }
+  syncInput();
+}
+
+// Subscription lane: the question is queued for Harry's runner; poll for the answer.
+// Returns the answer, or { failed } when the runner can't answer (so the API lane takes over).
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitForRunner(qid, gen) {
+  const started = Date.now();
+  while (Date.now() - started < 120000) {
+    await sleep(3000);
+    if (gen !== asst.gen) return { failed: "cancelled" };
+    const a = await call("/assistant/answer?qid=" + encodeURIComponent(qid));
+    if (!a.pending) return a.failed ? { failed: a.failed } : a;
+    if (a.runner_online === false) return { failed: "the runner went offline" };
+  }
+  return { failed: "no answer after 2 minutes" };
+}
+
+async function askDba() {
+  const input = $("#dbaInput"), q = input.value.trim();
+  if (!q || asst.busy || !asst.ready) return;
+  const gen = asst.gen;
+  input.value = "";
+  asst.transcript.push({ role: "you", text: q }); asst.busy = true;
+  saveAsst(); renderLog(); syncInput();
+  try {
+    let r = await call("/assistant", { question: q, history: asst.history });
+    let note = "";
+    if (r.pending && r.qid) {
+      $("#dbaBusy").textContent = "Thinking… (via subscription; this can take up to a minute)";
+      const sub = await waitForRunner(r.qid, gen);
+      if (gen !== asst.gen) return;
+      if (sub.failed) {
+        note = "Subscription unavailable (" + sub.failed + "); answered via API";
+        $("#dbaBusy").textContent = "Thinking… (via API)";
+        try { r = await call("/assistant", { question: q, history: asst.history, lane: "api" }); }
+        catch (e) { throw new Error("Subscription unavailable (" + sub.failed + "), and the API lane failed: " + e.message); }
+      } else r = sub;
+    }
+    if (gen !== asst.gen) return;
+    asst.history = Array.isArray(r.history) ? r.history : [];
+    asst.transcript.push({ role: "agent", text: r.reply || "(no answer)", proposals: Array.isArray(r.proposals) ? r.proposals : [], lane: r.lane || "", note });
+    if (r.usage && asst.status) { asst.status.model = r.usage.model; asst.status.used_today = r.usage.used_today; asst.status.daily_limit = r.usage.daily_limit; renderFoot(); }
+  } catch (e) {
+    if (gen !== asst.gen) return;
+    asst.transcript.push({ role: "error", text: e.message });
+    if (/isn't (set up|available)/.test(e.message)) { asst.ready = false; $("#dbaFoot").textContent = NOT_SET_UP; }
+  }
+  asst.busy = false; saveAsst(); renderLog(); syncInput();
+  if (!input.disabled) input.focus();
+}
+
+function setDbaOpen(open) {
+  asst.open = open; saveAsst();
+  $("#dba").hidden = !open; document.body.classList.toggle("dba-open", open);
+  const t = $("#dbaToggle");
+  t.setAttribute("aria-expanded", String(open)); t.setAttribute("aria-label", open ? "Close the DBA agent" : "Open the DBA agent");
+  t.classList.toggle("primary", open);
+  if (open) { renderLog(); syncInput(); loadAsstStatus(); $("#dbaInput").focus(); }
+}
+
+$("#dbaToggle").addEventListener("click", () => setDbaOpen($("#dba").hidden));
+$("#dbaClose").addEventListener("click", () => { setDbaOpen(false); $("#dbaToggle").focus(); });
+$("#dba").addEventListener("keydown", (e) => { if (e.key === "Escape") { setDbaOpen(false); $("#dbaToggle").focus(); } });
+$("#dbaNew").addEventListener("click", () => {
+  asst.gen++; asst.history = []; asst.transcript = []; asst.busy = false;
+  saveAsst(); renderLog(); syncInput(); $("#dbaInput").focus();
+});
+$("#dbaSend").addEventListener("click", askDba);
+$("#dbaInput").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); askDba(); } });
 
 if (state.token) refresh(); else signIn(linkError);
 </script>
