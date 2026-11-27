@@ -7,13 +7,18 @@
 <style>
   body { margin:0; min-height:100vh; display:grid; place-items:center; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:#f7f7f5; color:#1d1d1b; padding:24px; }
   @media (prefers-color-scheme: dark) { body { background:#151514; color:#ecebe6; } }
-  main { max-width:440px; }
+  main { max-width:480px; }
+  a { color:#2f5fd0; } @media (prefers-color-scheme: dark) { a { color:#7fa2ff; } }
 </style>
 </head>
 <body>
 <main>
   <h1>Continuity hub sign-in</h1>
-  <p>This page is where team members approve Claude apps connecting to the studio's continuity hub. It opens automatically from a Claude app's "connect" button; there's nothing to do here directly.</p>
+  <p>The studio's continuity hub.</p>
+  <ul>
+    <li><a href="admin/">Admin page</a>: tasks, approvals, stations and activity. Sign in with the email your hub admin linked to your station.</li>
+    <li>Connecting a Claude app? Its "connect" button brings you to the sign-in page automatically; there's nothing to do here.</li>
+  </ul>
 </main>
 </body>
 </html>
