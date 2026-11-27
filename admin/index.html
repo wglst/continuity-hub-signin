@@ -137,7 +137,12 @@ function signInWithEmail(message) {
         el("p", {}, "We sent a sign-in link to " + address + ". Open it on this device; it brings you back here signed in."),
         el("p", { class: "muted" }, "No email after a minute? Check spam, or ask your hub admin whether your address is invited and linked to a station."),
         el("button", { class: "act", onclick: () => signIn() }, "Use a different email"))));
-    } catch (e) { err.textContent = e.message; send.disabled = false; }
+    } catch (e) {
+      err.textContent = /signups? not allowed/i.test(e.message)
+        ? "There's no invited account for " + address + ". Check the spelling, or ask your hub admin to invite you."
+        : e.message;
+      send.disabled = false;
+    }
   };
   send.addEventListener("click", go);
   email.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
